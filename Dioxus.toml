@@ -1,0 +1,6 @@
+[application]
+name = "fit_journal"
+
+[bundle]
+identifier = "com.fitjournal.app"
+publisher = "FitJournal"
