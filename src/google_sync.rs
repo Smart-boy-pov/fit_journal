@@ -1,11 +1,12 @@
-use crate::db::DB_FILE;
+use crate::db::{
+    export_user_sync_payload, import_user_sync_payload, mark_google_synced, UserSyncPayload,
+};
 use serde::Deserialize;
-use std::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 const REDIRECT_URI: &str = "http://127.0.0.1:18423/callback";
-const DRIVE_FILE_NAME: &str = "fit_journal.db";
+const DRIVE_SYNC_FILE: &str = "fit_journal_sync.json";
 
 pub struct GoogleAuthResult {
     pub sub: String,
@@ -56,6 +57,12 @@ pub fn open_url(url: &str) {
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(escaped) = serde_json::to_string(url) {
+            let _ = dioxus::document::eval(&format!("window.open({escaped}, '_blank');"));
+        }
+    }
 }
 
 fn url_encode(s: &str) -> String {
@@ -99,7 +106,7 @@ pub async fn start_google_auth(
     client_secret: String,
 ) -> Result<GoogleAuthResult, String> {
     if client_id.trim().is_empty() {
-        return Err("Введите Google Client ID в настройках профиля.".into());
+        return Err("Введите Google OAuth Client ID в настройках синхронизации.".into());
     }
 
     let listener = TcpListener::bind("127.0.0.1:18423")
@@ -108,7 +115,7 @@ pub async fn start_google_auth(
 
     let scope = "openid email profile https://www.googleapis.com/auth/drive.appdata";
     let auth_url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=select_account%20consent",
         url_encode(client_id.trim()),
         url_encode(REDIRECT_URI),
         url_encode(scope),
@@ -210,6 +217,9 @@ async fn refresh_access_token(
     client_secret: &str,
     refresh_token: &str,
 ) -> Result<String, String> {
+    if client_id.trim().is_empty() {
+        return Err("Укажите Google OAuth Client ID в настройках.".into());
+    }
     if refresh_token.trim().is_empty() {
         return Err("Сначала войдите в Google-аккаунт.".into());
     }
@@ -241,10 +251,13 @@ async fn refresh_access_token(
     Ok(token.access_token)
 }
 
-async fn find_drive_db_id(client: &reqwest::Client, access_token: &str) -> Result<Option<String>, String> {
+async fn find_drive_sync_file_id(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<Option<String>, String> {
     let url = format!(
         "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=name%3D'{}'&fields=files(id)",
-        DRIVE_FILE_NAME
+        DRIVE_SYNC_FILE
     );
     let res = client
         .get(&url)
@@ -266,41 +279,45 @@ async fn find_drive_db_id(client: &reqwest::Client, access_token: &str) -> Resul
     Ok(list.files.into_iter().next().map(|f| f.id))
 }
 
-pub async fn upload_db_to_google(
+pub async fn upload_user_to_google(
+    user_id: i64,
     client_id: String,
     client_secret: String,
     refresh_token: String,
 ) -> Result<(), String> {
+    let payload = export_user_sync_payload(user_id)?;
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("Ошибка сериализации данных: {e}"))?;
+
     let access_token = refresh_access_token(&client_id, &client_secret, &refresh_token).await?;
-    let bytes = fs::read(DB_FILE).map_err(|e| format!("Не удалось прочитать {DB_FILE}: {e}"))?;
     let client = reqwest::Client::new();
 
-    if let Some(file_id) = find_drive_db_id(&client, &access_token).await? {
+    if let Some(file_id) = find_drive_sync_file_id(&client, &access_token).await? {
         let url = format!(
             "https://www.googleapis.com/upload/drive/v3/files/{file_id}?uploadType=media"
         );
         let res = client
             .patch(&url)
             .bearer_auth(&access_token)
-            .header("Content-Type", "application/octet-stream")
+            .header("Content-Type", "application/json")
             .body(bytes)
             .send()
             .await
-            .map_err(|e| format!("Ошибка выгрузки базы: {e}"))?;
+            .map_err(|e| format!("Ошибка выгрузки данных: {e}"))?;
 
         if !res.status().is_success() {
             let txt = res.text().await.unwrap_or_default();
             return Err(format!("Google Drive вернул ошибку: {txt}"));
         }
     } else {
-        let boundary = "fit_journal_sync_boundary_991";
+        let boundary = "fit_journal_sync_boundary_992";
         let meta = format!(
-            "{{\"name\":\"{DRIVE_FILE_NAME}\",\"parents\":[\"appDataFolder\"]}}"
+            "{{\"name\":\"{DRIVE_SYNC_FILE}\",\"parents\":[\"appDataFolder\"]}}"
         );
         let mut body = Vec::new();
         body.extend_from_slice(
             format!(
-                "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+                "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
             )
             .as_bytes(),
         );
@@ -325,19 +342,21 @@ pub async fn upload_db_to_google(
         }
     }
 
+    mark_google_synced(user_id);
     Ok(())
 }
 
-pub async fn download_db_from_google(
+pub async fn download_user_from_google(
+    user_id: i64,
     client_id: String,
     client_secret: String,
     refresh_token: String,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let access_token = refresh_access_token(&client_id, &client_secret, &refresh_token).await?;
     let client = reqwest::Client::new();
 
-    let Some(file_id) = find_drive_db_id(&client, &access_token).await? else {
-        return Err("В облаке Google пока нет сохранённой базы данных.".into());
+    let Some(file_id) = find_drive_sync_file_id(&client, &access_token).await? else {
+        return Err("В облаке Google для этого аккаунта пока нет сохранённых данных.".into());
     };
 
     let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media");
@@ -346,18 +365,19 @@ pub async fn download_db_from_google(
         .bearer_auth(&access_token)
         .send()
         .await
-        .map_err(|e| format!("Ошибка скачивания базы: {e}"))?;
+        .map_err(|e| format!("Ошибка скачивания данных: {e}"))?;
 
     if !res.status().is_success() {
         let txt = res.text().await.unwrap_or_default();
         return Err(format!("Google Drive вернул ошибку: {txt}"));
     }
 
-    let bytes = res
-        .bytes()
+    let payload: UserSyncPayload = res
+        .json()
         .await
-        .map_err(|e| format!("Ошибка чтения скачанного файла: {e}"))?;
-    fs::write(DB_FILE, &bytes).map_err(|e| format!("Не удалось записать {DB_FILE}: {e}"))?;
+        .map_err(|e| format!("Ошибка разбора облачных данных: {e}"))?;
 
-    Ok(())
+    let added = import_user_sync_payload(user_id, payload)?;
+    mark_google_synced(user_id);
+    Ok(added)
 }
